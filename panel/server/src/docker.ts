@@ -2557,6 +2557,41 @@ export function assertWechatMpUrl(rawUrl: unknown): string {
   return u.toString();
 }
 
+// assertOpenableWechatUrl 是「文件传输助手打开链接」的白名单校验。
+//   - mp：微信公众号文章（mp.weixin.qq.com，任意路径）
+//   - sph：视频号分享页（weixin.qq.com/sph/<id>）
+// 视频号页面在微信内置浏览器里打开后才会建立 channels.weixin.qq.com 会话，
+// 这是「免元宝」直连所必需的预热步骤。
+export function assertOpenableWechatUrl(rawUrl: unknown, mode: 'mp' | 'sph'): string {
+  if (mode === 'mp') return assertWechatMpUrl(rawUrl);
+  const s = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!s || s.length > 2048 || /[\s\0]/.test(s)) {
+    const err: any = new Error('url 参数不合法');
+    err.statusCode = 400;
+    throw err;
+  }
+  let u: URL;
+  try {
+    u = new URL(s);
+  } catch {
+    const err: any = new Error('url 格式不合法');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (
+    (u.protocol !== 'https:' && u.protocol !== 'http:') ||
+    u.hostname.toLowerCase() !== 'weixin.qq.com' ||
+    !u.pathname.startsWith('/sph/') ||
+    u.username ||
+    u.password
+  ) {
+    const err: any = new Error('仅允许打开 weixin.qq.com/sph/ 形式的视频号分享链接');
+    err.statusCode = 400;
+    throw err;
+  }
+  return u.toString();
+}
+
 // 检测 Linux 微信（4.1+）是否已进入登录后的主窗口：
 // 扫码登录窗同样是 WM_CLASS="wechat" 但尺寸约 380x520；登录后的主界面尺寸 >= 700x500。
 const FIND_WECHAT_MAIN_SH = [
@@ -2594,6 +2629,8 @@ export async function restartWechatProcess(inst: Instance): Promise<void> {
 
 // Addon 自动刷新诊断详情，供路由层记录日志并在未确认刷新时透传排障信息
 export interface RefreshArticleDetail {
+  /** mp=公众号文章（以缓存计数增加为成功判据）；sph=视频号分享页（以内置浏览器打开并等待加载为判据）。 */
+  mode?: 'mp' | 'sph';
   helperPos?: string;
   helperCandidates?: number;
   precleaned?: number;
@@ -2918,7 +2955,22 @@ export async function refreshArticleViaFileHelper(
   rawUrl: string,
   shouldAbort?: () => boolean,
 ): Promise<{ ok: true; refreshed: boolean; detail: RefreshArticleDetail }> {
-  const validUrl = assertWechatMpUrl(rawUrl);
+  return openUrlViaFileHelper(inst, rawUrl, shouldAbort, 'mp');
+}
+
+// openUrlViaFileHelper 在「文件传输助手」里发送链接并点击消息气泡中的链接，
+// 让微信内置浏览器打开它（这是 wxdown 刷新会话密钥、sphdown 预热视频号会话的同一套动作）。
+//
+// mode='mp'  ：公众号文章，以本地 mp URL 缓存计数增加作为成功判据；
+// mode='sph' ：视频号分享页，以内置浏览器成功打开并等待页面加载作为判据
+//              （页面 JS 会建立 channels.weixin.qq.com 会话，随后 sidecar 重新提取 cookie）。
+export async function openUrlViaFileHelper(
+  inst: Instance,
+  rawUrl: string,
+  shouldAbort: (() => boolean) | undefined,
+  mode: 'mp' | 'sph',
+): Promise<{ ok: true; refreshed: boolean; detail: RefreshArticleDetail }> {
+  const validUrl = assertOpenableWechatUrl(rawUrl, mode);
   const urlB64 = Buffer.from(validUrl, 'utf8').toString('base64');
   const helperNameB64 = Buffer.from('文件传输助手', 'utf8').toString('base64');
   const mpUrlPyB64 = Buffer.from(COUNT_WECHAT_MP_URLS_PY, 'utf8').toString('base64');
@@ -3062,6 +3114,7 @@ export async function refreshArticleViaFileHelper(
           ok: true,
           refreshed: false,
           detail: {
+            mode,
             helperPos,
             helperCandidates,
             precleaned,
@@ -3105,6 +3158,7 @@ export async function refreshArticleViaFileHelper(
         'sleep 0.25',
         xdoKey('Return'),
         'sleep 0.95',
+        `MODE=${mode}`,
         `BEFORE_N=$(python3 ${CLIP_DIR}/mp_urls.py 2>/dev/null || echo 0)`,
         `BPOS=$(ffmpeg -loglevel error -f x11grab -video_size "\${WW}x\${WH}" -i "\${DISPLAY}+\${WX},\${WY}" -frames:v 1 -f image2pipe -vcodec ppm - | python3 ${CLIP_DIR}/scan_bubble.py 2>/dev/null || echo "0 0 0 0 0 0 0 0 0 0")`,
         'set -- $BPOS',
@@ -3136,18 +3190,26 @@ export async function refreshArticleViaFileHelper(
         '  done',
         'fi',
         'if [ "$APPEX_OPENED" = "1" ]; then',
-        '  c_i=0',
-        '  while [ "$c_i" -lt 20 ]; do',
-        '    sleep 0.6',
-        `    NOW_N=$(python3 ${CLIP_DIR}/mp_urls.py 2>/dev/null || echo 0)`,
-        '    if [ "$NOW_N" -gt "$BEFORE_N" ] 2>/dev/null; then',
-        '      CACHE_UPDATED=1',
-        '      if [ "$c_i" -lt 3 ]; then sleep 2.0; else sleep 1.4; fi',
-        '      REFRESHED=1',
-        '      break',
-        '    fi',
-        '    c_i=$((c_i + 1))',
-        '  done',
+        '  if [ "$MODE" = "sph" ]; then',
+        // 视频号分享页没有 mp URL 缓存计数可数：内置浏览器打开后固定等待页面加载，
+        // 页面 JS 会建立 channels.weixin.qq.com 会话；后续由 sidecar 重新提取 cookie 验证。
+        '    sleep 6',
+        '    CACHE_UPDATED=1',
+        '    REFRESHED=1',
+        '  else',
+        '    c_i=0',
+        '    while [ "$c_i" -lt 20 ]; do',
+        '      sleep 0.6',
+        `      NOW_N=$(python3 ${CLIP_DIR}/mp_urls.py 2>/dev/null || echo 0)`,
+        '      if [ "$NOW_N" -gt "$BEFORE_N" ] 2>/dev/null; then',
+        '        CACHE_UPDATED=1',
+        '        if [ "$c_i" -lt 3 ]; then sleep 2.0; else sleep 1.4; fi',
+        '        REFRESHED=1',
+        '        break',
+        '      fi',
+        '      c_i=$((c_i + 1))',
+        '    done',
+        '  fi',
         'fi',
         // 严禁调用 pkill 或 xdotool windowclose（libxdo 的 windowclose 底层调用 XDestroyWindow 强拆顶层及子窗口，
         // 会触发 WeChatAppEx X11 BadWindow 致命错误崩溃，导致微信主进程与内置浏览器的常驻 IPC 通道断裂）。
@@ -3183,6 +3245,7 @@ export async function refreshArticleViaFileHelper(
         ok: true,
         refreshed,
         detail: {
+          mode,
           helperPos,
           helperCandidates,
           precleaned,

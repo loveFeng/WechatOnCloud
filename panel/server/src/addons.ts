@@ -15,7 +15,7 @@ import {
 import { appendInstanceLog, appendPanelLog } from './logs.js';
 import { instanceAppType, listInstances, type InstalledAddon, type Instance } from './store.js';
 
-export type PanelAction = 'refresh-article' | 'instance-status' | 'restart-wechat';
+export type PanelAction = 'refresh-article' | 'instance-status' | 'restart-wechat' | 'open-channels';
 
 export interface AddonMountSpec {
   type: 'instance-data' | 'output';
@@ -87,7 +87,12 @@ const PANEL_PORT = Number(process.env.PORT || 8080);
 const SAFE_UID = /^\d+$/.test(PUID) ? PUID : '1000';
 const SAFE_GID = /^\d+$/.test(PGID) ? PGID : '1000';
 const ADDON_ID_RE = /^[a-z0-9][a-z0-9-]{1,31}$/;
-const PANEL_ACTIONS = new Set<PanelAction>(['refresh-article', 'instance-status', 'restart-wechat']);
+const PANEL_ACTIONS = new Set<PanelAction>([
+  'refresh-article',
+  'instance-status',
+  'restart-wechat',
+  'open-channels',
+]);
 
 const BUILTIN_MANIFESTS: AddonManifest[] = [
   {
@@ -150,9 +155,9 @@ const BUILTIN_MANIFESTS: AddonManifest[] = [
     description:
       '解析视频号分享链接并按清晰度下载视频到固定目录（/out/videos），提供 AI MCP 工具：' +
       'channels_resolve / channels_download（同步，超时自动转任务）/ channels_download_async / channels_get_task / ' +
-      'channels_list_tasks / channels_status / channels_list_files / channels_refresh_cookie',
-    version: '0.2.0',
-    image: process.env.WOC_SPHDOWN_IMAGE || 'sphdown/sphdown-d:0.2.0',
+      'channels_list_tasks / channels_status / channels_list_files / channels_refresh_cookie / channels_open_in_wechat',
+    version: '0.2.1',
+    image: process.env.WOC_SPHDOWN_IMAGE || 'sphdown/sphdown-d:0.2.1',
     supportedApps: ['wechat'],
     // 挂微信数据卷（只读）：从内嵌浏览器的 Cookies 库提取视频号会话 Cookie，免去手填元宝 Cookie。
     // 与归档插件一样以 :ro 挂载，sidecar 只读不写微信数据。
@@ -190,6 +195,11 @@ const BUILTIN_MANIFESTS: AddonManifest[] = [
       },
       // 全部选项可选：默认从微信数据卷自动提取会话 Cookie，无需任何配置。
       required: [],
+    },
+    // 视频号会话预热需要在微信桌面里打开分享链接（文件传输助手 → 点击气泡）。
+    // 只申请所需动作：open-channels 预热、instance-status 查询运行状态。
+    requires: {
+      panelActions: ['open-channels', 'instance-status'],
     },
     healthcheck: {
       type: 'http',

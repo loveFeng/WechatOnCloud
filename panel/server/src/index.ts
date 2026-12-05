@@ -52,8 +52,10 @@ import {
   isFromInstanceNetwork,
   isFromAddonNetwork,
   assertWechatMpUrl,
+  assertOpenableWechatUrl,
   checkWechatLoggedIn,
   refreshArticleViaFileHelper,
+  openUrlViaFileHelper,
   restartWechatProcess,
   dockerProxySubnets,
   inspectSelf,
@@ -2216,6 +2218,67 @@ app.post('/api/addon/v1/instances/:id/actions/refresh-article', async (req, repl
     const status = Number(e?.statusCode) || (code ? 409 : 500);
     appendInstanceLog(id, `[addon] 自动刷新未完成（${code || status}）：${e?.message || e}`);
     return reply.code(status).send({ ...(code ? { code } : {}), error: e?.message || '自动刷新失败' });
+  } finally {
+    autoRefreshHolders.delete(id);
+  }
+});
+
+// 视频号会话预热：在文件传输助手里发送分享链接并点击气泡，让微信内置浏览器打开页面，
+// 从而建立 channels.weixin.qq.com 会话（sphdown 随后重新提取 cookie，实现免元宝直连）。
+app.post('/api/addon/v1/instances/:id/actions/open-channels', async (req, reply) => {
+  const id = String((req.params as any).id || '');
+  const auth = verifyAddonRequestToken(req.headers.authorization, id, 'open-channels');
+  if (!auth.ok) return reply.code(auth.statusCode).send({ error: auth.error });
+  const inst = auth.instance;
+
+  let validUrl: string;
+  try {
+    validUrl = assertOpenableWechatUrl((req.body as any)?.url, 'sph');
+  } catch (e: any) {
+    return reply.code(e?.statusCode || 400).send({ error: e?.message || 'url 参数不合法' });
+  }
+
+  // 与 refresh-article 共用控制权互斥：用户正在远程操作桌面时绝不抢焦点。
+  const human = activeHumanHolder(id);
+  if (human) {
+    appendInstanceLog(id, `[addon] 跳过视频号预热：用户「${human.username}」正在操作桌面`);
+    return reply.code(409).send({
+      code: 'CONTROL_BUSY',
+      error: `用户「${human.username}」正在远程操作桌面，跳过本次视频号预热`,
+      holder: human.username,
+    });
+  }
+  if (isAutoRefreshing(id)) {
+    return reply.code(409).send({ code: 'REFRESH_BUSY', error: '该实例正在执行自动操作，请稍候' });
+  }
+  if ((await instanceRuntime(inst)) !== 'running') {
+    return reply.code(409).send({ code: 'INSTANCE_NOT_RUNNING', error: '实例容器未运行' });
+  }
+
+  autoRefreshHolders.set(id, { at: Date.now() });
+  try {
+    appendInstanceLog(id, `[addon] 触发文件传输助手打开视频号分享页（预热 channels 会话）`);
+    const res = await openUrlViaFileHelper(inst, validUrl, () => !!activeHumanHolder(id), 'sph');
+    const d = res.detail || {};
+    appendInstanceLog(
+      id,
+      `[addon] 视频号预热完成（opened=${res.refreshed}, appex=${!!d.appexOpened}, click=${d.clickPos || '-'}${d.reason ? ', reason=' + d.reason : ''}）`,
+    );
+    if (!res.refreshed) {
+      return reply.code(502).send({
+        ok: false,
+        opened: false,
+        code: 'OPEN_NOT_CONFIRMED',
+        error: d.reason || '已发送链接但未能确认内置浏览器打开视频号页面',
+        detail: d,
+      });
+    }
+    return { ok: true, opened: true, detail: d };
+  } catch (e: any) {
+    const code = typeof e?.code === 'string' ? e.code : undefined;
+    const status = Number(e?.statusCode) || (code ? 409 : 500);
+    appendInstanceLog(id, `[addon] 视频号预热未完成（${code || status}）：${e?.message || e}`);
+    return reply.code(status).send({ ...(code ? { code } : {}), error: e?.message || '视频号预热失败' });
   } finally {
     autoRefreshHolders.delete(id);
   }
