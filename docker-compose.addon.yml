@@ -5,7 +5,8 @@
 #   2. 面板使用插件分支镜像（默认 woc-panel:addon），微信实例仍使用官方原版 wechat-on-cloud 镜像。
 #   3. 插件 Sidecar 由面板在网页「管理 → 附加功能」勾选后按需拉起：
 #      - 公众号素材归档（默认 wxdown/wxdown-d:1.0.0）
-#      - 视频号下载（默认 sphdown/sphdown-d:0.1.0，纯 HTTP 解析，需在面板里填元宝 Cookie）
+#      - 视频号下载（默认 sphdown/sphdown-d:0.2.1：只读挂载微信数据卷自动提取会话 Cookie，
+#        并可通过面板 open-channels 动作在微信里打开分享页；元宝 Cookie 为可选兜底）
 #
 # 启动命令：
 #   docker compose -f docker-compose.addon.yml up -d
@@ -31,8 +32,8 @@ services:
       - WOC_ADDON_OUTPUT_ROOT=${WOC_ADDON_OUTPUT_ROOT:-}
       # 归档插件 Sidecar 镜像名（固定版本 Tag，本地已有同名镜像时面板直接复用，不联网拉取）
       - WOC_WXDOWN_IMAGE=${WOC_WXDOWN_IMAGE:-wxdown/wxdown-d:1.0.0}
-      # 视频号下载插件 Sidecar 镜像名（同上；需先本地构建或导入 sphdown/sphdown-d:0.1.0）
-      - WOC_SPHDOWN_IMAGE=${WOC_SPHDOWN_IMAGE:-sphdown/sphdown-d:0.1.0}
+      # 视频号下载插件 Sidecar 镜像名（同上；需先本地构建或导入 sphdown/sphdown-d:0.2.1）
+      - WOC_SPHDOWN_IMAGE=${WOC_SPHDOWN_IMAGE:-sphdown/sphdown-d:0.2.1}
       # 插件专用隔离网络名（默认 woc-addons，仅面板与插件容器互通，隔离微信实例容器）
       - WOC_ADDON_NETWORK=${WOC_ADDON_NETWORK:-woc-addons}
       # 插件运行配置与凭据持久化目录（位于下方 ./data-panel 卷内）
