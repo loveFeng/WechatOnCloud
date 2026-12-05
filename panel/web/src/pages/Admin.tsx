@@ -1400,7 +1400,7 @@ function InstanceAdminCard({
     ...(!offline ? [{ label: '重启', onClick: onRestart }, { label: '停止', onClick: onStop }] : []),
     { label: '日志', title: '实例日志（含重启原因与上一容器日志快照）', onClick: () => window.open(api.instanceLogsUrl(inst.id), '_blank') },
     { group: '设置' },
-    { label: '附加功能（插件）', title: '启用公众号素材归档、配置定时抓取与查看 MCP 接入凭据', onClick: onAddons },
+    { label: '附加功能（插件）', title: '启用公众号素材归档 / 视频号下载，配置参数并查看 MCP 接入凭据', onClick: onAddons },
     { label: '重命名', onClick: onRename },
     { label: '分配账户', onClick: onAssign },
     { label: '图标', title: '内置图标 / 上传图片裁剪', onClick: onIcon },
@@ -2320,7 +2320,12 @@ function InstanceAddonsModal({
     setBusy(true);
     try {
       const res = await api.rotateInstanceMcpToken(inst.id);
-      setMcp((prev) => ({ enabled: prev?.enabled ?? true, path: res.path, mcpToken: res.mcpToken }));
+      setMcp((prev) => ({
+        enabled: prev?.enabled ?? true,
+        path: res.path,
+        mcpToken: res.mcpToken,
+        endpoints: res.endpoints ?? prev?.endpoints,
+      }));
       toast('MCP 与插件凭据已轮换', 'ok');
     } catch (e: any) {
       setErr(e?.message || '轮换凭据失败');
@@ -2329,13 +2334,13 @@ function InstanceAddonsModal({
     }
   };
 
-  const copyMcpJson = async () => {
+  const copyMcpJson = async (endpoint: { addonId: string; name: string; path: string }) => {
     if (!mcp) return;
-    const url = `${window.location.origin}${mcp.path}`;
+    const url = `${window.location.origin}${endpoint.path}`;
     const snippet = JSON.stringify(
       {
         mcpServers: {
-          [`wxdown-${inst.id}`]: {
+          [`${endpoint.addonId}-${inst.id}`]: {
             type: 'http',
             url,
             headers: { Authorization: `Bearer ${mcp.mcpToken}` },
@@ -2353,6 +2358,15 @@ function InstanceAddonsModal({
       setShowToken(true);
     }
   };
+
+  // 只展示当前勾选中的插件对应的 MCP 端点（取消勾选后不再显示）。
+  const enabledMcpAddons = (
+    mcp?.endpoints?.length
+      ? mcp.endpoints
+      : mcp
+        ? [{ addonId: 'wxdown-archiver', name: '公众号素材归档', path: mcp.path }]
+        : []
+  ).filter((ep) => !!addonMap[ep.addonId]);
 
   return (
     <div className="modal-mask" onClick={onClose}>
@@ -2380,13 +2394,25 @@ function InstanceAddonsModal({
             ))}
           </div>
         )}
-        {mcp && addonMap['wxdown-archiver'] && (
+        {mcp && enabledMcpAddons.length > 0 && (
           <div style={{ marginTop: 12 }}>
             <div className="field-label">AI MCP 接入信息</div>
-            <div className="muted small" style={{ wordBreak: 'break-all', lineHeight: 1.7 }}>
-              <div>
-                端点：<code>{`${window.location.origin}${mcp.path}`}</code>
+            {enabledMcpAddons.map((ep) => (
+              <div key={ep.addonId} style={{ marginTop: 6 }}>
+                <div className="muted small" style={{ wordBreak: 'break-all', lineHeight: 1.7 }}>
+                  <div style={{ fontWeight: 600 }}>{ep.name}</div>
+                  <div>
+                    端点：<code>{`${window.location.origin}${ep.path}`}</code>
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 8, marginTop: 6, flexWrap: 'wrap' }}>
+                  <button type="button" className="btn" onClick={() => copyMcpJson(ep)}>
+                    复制该插件 MCP 配置
+                  </button>
+                </div>
               </div>
+            ))}
+            <div className="muted small" style={{ wordBreak: 'break-all', lineHeight: 1.7, marginTop: 8 }}>
               <div>
                 Token：<code>{showToken ? mcp.mcpToken : `${mcp.mcpToken.slice(0, 6)}••••••••${mcp.mcpToken.slice(-4)}`}</code>
               </div>
@@ -2394,9 +2420,6 @@ function InstanceAddonsModal({
             <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
               <button type="button" className="btn" onClick={() => setShowToken((v) => !v)}>
                 {showToken ? '隐藏 Token' : '显示 Token'}
-              </button>
-              <button type="button" className="btn" onClick={copyMcpJson}>
-                复制 MCP 配置
               </button>
               <button type="button" className="btn" disabled={busy} onClick={rotateToken}>
                 轮换凭据

@@ -40,6 +40,9 @@ export interface AddonManifest {
   image: string;
   supportedApps?: string[];
   mounts: AddonMountSpec[];
+  // 容器内实际写文件的目录（默认取 output 挂载的 target）。用于同一输出卷下按插件分目录，
+  // 例如 /out/videos；目录由 sidecar 自行创建（/out 已对 1000:1000 可写）。
+  outputDir?: string;
   options?: {
     type: 'object';
     properties: Record<string, AddonOptionProperty>;
@@ -140,6 +143,68 @@ const BUILTIN_MANIFESTS: AddonManifest[] = [
       memory: '512m',
     },
   },
+  {
+    apiVersion: 'woc.addon/v1',
+    id: 'sphdown-channels',
+    name: '视频号下载',
+    description:
+      '解析视频号分享链接并按清晰度下载视频到固定目录（/out/videos），提供 AI MCP 工具：' +
+      'channels_resolve / channels_download（同步，超时自动转任务）/ channels_download_async / channels_get_task / ' +
+      'channels_list_tasks / channels_status / channels_list_files / channels_refresh_cookie',
+    version: '0.2.0',
+    image: process.env.WOC_SPHDOWN_IMAGE || 'sphdown/sphdown-d:0.2.0',
+    supportedApps: ['wechat'],
+    // 挂微信数据卷（只读）：从内嵌浏览器的 Cookies 库提取视频号会话 Cookie，免去手填元宝 Cookie。
+    // 与归档插件一样以 :ro 挂载，sidecar 只读不写微信数据。
+    mounts: [
+      { type: 'instance-data', target: '/config', mode: 'ro' },
+      { type: 'output', target: '/out', mode: 'rw' },
+    ],
+    outputDir: '/out/videos',
+    options: {
+      type: 'object',
+      properties: {
+        cookie: {
+          type: 'string',
+          title: '元宝登录 Cookie（可选）',
+          description:
+            'yuanbao.tencent.com 的登录 Cookie。默认无需填写：插件会从微信数据卷自动提取视频号会话 Cookie 直连。' +
+            '仅当自动提取失败（如微信尚未打开过视频号）时才需要兜底。',
+          placeholder: '留空即可',
+          default: '',
+        },
+        channelsCookie: {
+          type: 'string',
+          title: '视频号会话 Cookie（可选，覆盖自动提取）',
+          description: 'channels.weixin.qq.com 的登录 Cookie；填写后优先于自动提取，用于自动提取失效时手动兜底。',
+          placeholder: '留空则自动从微信数据卷提取',
+          default: '',
+        },
+        format: {
+          type: 'string',
+          title: '默认清晰度档位（可选）',
+          description: '如 xWT111；留空或 original 表示原始档，调用时也可由 MCP 参数覆盖。',
+          placeholder: '留空自动选最清晰',
+          default: '',
+        },
+      },
+      // 全部选项可选：默认从微信数据卷自动提取会话 Cookie，无需任何配置。
+      required: [],
+    },
+    healthcheck: {
+      type: 'http',
+      port: 8080,
+      path: '/healthz',
+    },
+    mcp: {
+      port: 4545,
+      path: '/mcp',
+    },
+    resources: {
+      // 纯 HTTP 解析 + 单文件下载流式落盘，无需大内存。
+      memory: '128m',
+    },
+  },
 ];
 
 function resolveAddonImage(rawImage: string): string {
@@ -166,6 +231,9 @@ function validateManifest(raw: any): AddonManifest | null {
     if (m.type === 'instance-data' && m.mode !== 'ro') return null;
     if (m.type === 'output' && m.mode !== 'rw') return null;
     if (m.type !== 'instance-data' && m.type !== 'output') return null;
+  }
+  if (raw.outputDir !== undefined) {
+    if (typeof raw.outputDir !== 'string' || !raw.outputDir.startsWith('/') || raw.outputDir.includes('..')) return null;
   }
   if (raw.requires?.panelActions) {
     if (!Array.isArray(raw.requires.panelActions)) return null;
@@ -230,6 +298,21 @@ function parseMemoryBytes(mem?: string): number {
   return Math.max(64 * 1024 * 1024, n * mult);
 }
 
+// 会保存登录凭据的插件选项字段：对非管理员下发实例信息时一律抹掉，避免凭据经 /api/instances 泄露。
+const SECRET_OPTION_KEYS = new Set(['cookie', 'channelsCookie']);
+
+export function redactAddonSecrets(addons?: InstalledAddon[]): InstalledAddon[] | undefined {
+  if (!addons?.length) return addons;
+  return addons.map((a) => {
+    if (!a?.options) return a;
+    const options: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(a.options)) {
+      options[k] = SECRET_OPTION_KEYS.has(k) && typeof v === 'string' && v ? '***' : v;
+    }
+    return { ...a, options };
+  });
+}
+
 // 校验并归一化前端传入的实例插件配置列表
 export function sanitizeInstalledAddons(raw: unknown, appType = 'wechat'): InstalledAddon[] {
   if (raw === undefined || raw === null) return [];
@@ -264,7 +347,8 @@ export function sanitizeInstalledAddons(raw: unknown, appType = 'wechat'): Insta
     const options: Record<string, unknown> = {};
     if (rawOpts && typeof rawOpts === 'object' && !Array.isArray(rawOpts)) {
       for (const [k, v] of Object.entries(rawOpts)) {
-        if (typeof v === 'string') options[k] = v.trim().slice(0, 2000);
+        // 单个字符串上限 8000：视频号下载插件需要在选项里保存较长的登录 Cookie。
+        if (typeof v === 'string') options[k] = v.trim().slice(0, 8000);
         else if (typeof v === 'boolean' || typeof v === 'number') options[k] = v;
         else if (Array.isArray(v)) options[k] = v.slice(0, 50);
       }
@@ -300,6 +384,15 @@ function buildAddonOptionsEnv(addonId: string, rawOptions?: Record<string, unkno
     opts.accounts = acctList;
     return JSON.stringify(opts);
   }
+  if (addonId === 'sphdown-channels') {
+    // 视频号下载插件只接受三个字符串选项；空值直接丢弃，避免把空 cookie 传进 sidecar。
+    const cleaned: Record<string, string> = {};
+    for (const key of ['cookie', 'channelsCookie', 'format']) {
+      const v = opts[key];
+      if (typeof v === 'string' && v.trim()) cleaned[key] = v.trim();
+    }
+    return Object.keys(cleaned).length ? JSON.stringify(cleaned) : '';
+  }
   return Object.keys(opts).length ? JSON.stringify(opts) : '';
 }
 
@@ -319,14 +412,18 @@ async function ensureAddonImage(image: string, instId: string): Promise<void> {
   });
 }
 
+// 准备输出挂载：输出卷/宿主目录始终挂在容器 /out，插件要写子目录时用 WOC_OUTPUT_DIR 指过去
+// （sidecar 以 1000:1000 运行，可自行 mkdir）。避免给命名卷做子目录绑定这种 Docker 不支持的写法。
 async function prepareOutputBind(inst: Instance, image: string): Promise<string> {
+  const initCmd = `mkdir -p /out && { chown ${SAFE_UID}:${SAFE_GID} /out 2>/dev/null || chmod 0777 /out 2>/dev/null || true; }`;
+
   if (ADDON_OUTPUT_ROOT) {
     const hostDir = `${ADDON_OUTPUT_ROOT}/${inst.id}`;
     // 确保宿主绑定目录对 1000:1000 可写（兼容 Linux/NAS root 自动建目录场景，Windows Docker Desktop 静默放行）
     const init = await docker.createContainer({
       Image: image,
       Entrypoint: ['sh', '-c'],
-      Cmd: [`mkdir -p /out && { chown ${SAFE_UID}:${SAFE_GID} /out 2>/dev/null || chmod 0777 /out 2>/dev/null || true; }`],
+      Cmd: [initCmd],
       User: '0:0',
       Labels: { 'woc.helper': 'addon-output-init' },
       HostConfig: {
@@ -416,30 +513,34 @@ async function ensureAddonsNow(inst: Instance): Promise<void> {
   for (const item of enabled) {
     const manifest = catalog.get(item.id)!;
     await ensureAddonImage(manifest.image, inst.id);
-    const outBind = await prepareOutputBind(inst, manifest.image);
 
     // 严格按白名单组装挂载：微信数据卷强制 :ro，绝不挂载 docker.sock
     const binds: string[] = [];
+    let outBind: string | null = null;
     for (const m of manifest.mounts) {
       if (m.type === 'instance-data') {
         binds.push(`${inst.volumeName}:${m.target}:ro`);
       } else if (m.type === 'output') {
+        if (!outBind) outBind = await prepareOutputBind(inst, manifest.image);
         binds.push(outBind.replace(/:\/out$/, `:${m.target}`));
       }
     }
 
     const optionsJson = buildAddonOptionsEnv(item.id, item.options);
+    // 实际写入目录：插件可声明 outputDir（如 /out/videos），默认与 output 挂载目标一致。
+    const outputTarget = manifest.outputDir || manifest.mounts.find((m) => m.type === 'output')?.target || '/out';
     const env = [
       `WOC_INSTANCE_ID=${inst.id}`,
       `WOC_INSTANCE_NAME=${inst.name}`,
       `WOC_ADDON_ID=${item.id}`,
       `WOC_ADDON_OPTIONS=${optionsJson}`,
       `WOC_WECHAT_DATA=/config`,
-      `WOC_OUTPUT_DIR=/out`,
+      `WOC_OUTPUT_DIR=${outputTarget}`,
       `WOC_PANEL_URL=http://woc-panel:${PANEL_PORT}`,
       `WOC_ADDON_TOKEN=${inst.addonToken || ''}`,
       `WOC_MCP_ADDR=0.0.0.0:${manifest.mcp?.port || 4545}`,
       `WOC_MCP_TOKEN=${inst.mcpToken || ''}`,
+      `WOC_STATUS_ADDR=0.0.0.0:${manifest.healthcheck?.port || 8080}`,
       `TZ=${TZ}`,
     ];
 

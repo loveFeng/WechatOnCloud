@@ -2595,6 +2595,10 @@ export async function restartWechatProcess(inst: Instance): Promise<void> {
 // Addon 自动刷新诊断详情，供路由层记录日志并在未确认刷新时透传排障信息
 export interface RefreshArticleDetail {
   helperPos?: string;
+  helperCandidates?: number;
+  precleaned?: number;
+  /** 是否命中了「置顶的『文件传输助手』」直达路径（未走搜索下拉框）。 */
+  pinnedHit?: boolean;
   bubbleBbox?: string;
   clickPos?: string;
   attempts?: number;
@@ -2603,24 +2607,58 @@ export interface RefreshArticleDetail {
   reason?: string;
 }
 
-// 采集微信内置浏览器核心 SQLite/WAL 缓存文件的最大 mtime_ns（跳过 0 字节 -journal 临时锁文件，防假阳性）
-const READ_WECHAT_CACHE_NS_PY = [
-  'import os, glob',
-  'ps = []',
-  'for pat in ("Share Data", "Share Data-wal", "History", "History-wal", "Favicons", "Favicons-wal"):',
-  '    ps.extend(glob.glob("/config/.xwechat/radium/web/profiles/**/" + pat, recursive=True))',
-  'ns = 0',
-  'for p in ps:',
+// 统计「微信内置浏览器打开公众号页面的累计次数」，用于判定刷新是否真的发生。
+// 不用文件 mtime：搜一搜、任意网页都会写 History，mtime 必然变化，是假阳性。
+// 也不用 URL 字符串出现次数：同一篇文章重复打开不会在 urls 表新增一行，计数不会涨。
+// 判据一（主力）：Share Data 是明文 SQLite，内置浏览器每打开一个 mp.weixin.qq.com 页面
+//   （文章 /s/ 或主页 profile_ext）都会写入 share_data_table 一行；用它数公众号页面行数，
+//   重复打开同一篇也会因 click_id 不同而新增一行，单调递增。
+// 判据二（补充）：未加密的 History 里 visits 表逐次访问计数；加密 profile 读不了就跳过。
+// 数据库被微信占用时用「拷贝到临时目录再读」避免 locked。
+const COUNT_WECHAT_MP_URLS_PY = [
+  'import glob, os, shutil, sqlite3, tempfile',
+  'total = 0',
+  'def count_db(path, query):',
+  '    d = tempfile.mkdtemp()',
   '    try:',
-  '        st = os.stat(p)',
-  '        if st.st_size > 0 and st.st_mtime_ns > ns:',
-  '            ns = st.st_mtime_ns',
-  '    except OSError:',
+  '        dst = os.path.join(d, "db")',
+  '        shutil.copy(path, dst)',
+  '        for suf in ("-journal", "-wal", "-shm"):',
+  '            try:',
+  '                if os.path.exists(path + suf):',
+  '                    shutil.copy(path + suf, dst + suf)',
+  '            except OSError:',
+  '                pass',
+  '        con = sqlite3.connect(dst)',
+  '        try:',
+  '            return int(con.execute(query).fetchone()[0] or 0)',
+  '        finally:',
+  '            con.close()',
+  '    finally:',
+  '        shutil.rmtree(d, ignore_errors=True)',
+  'for p in glob.glob("/config/.xwechat/radium/web/profiles/**/Share Data", recursive=True):',
+  '    try:',
+  '        if os.path.isdir(p):',
+  '            continue',
+  '        total += count_db(p, "select count(*) from share_data_table where url like \'%mp.weixin.qq.com%\'")',
+  '    except Exception:',
   '        pass',
-  'print(ns)',
+  'for p in glob.glob("/config/.xwechat/radium/web/profiles/**/History", recursive=True):',
+  '    try:',
+  '        total += count_db(p, "select count(*) from visits v join urls u on v.url=u.id where u.url like \'%mp.weixin.qq.com%\'")',
+  '    except Exception:',
+  '        pass',
+  'print(total)',
 ].join('\n');
 
-// 在搜索下拉框（x>=60 跳过左侧竖条导航栏的绿色聊天图标）从上往下定位第一个连续 #07C160 微信绿图标块
+// 在搜索下拉框（x>=60 跳过左侧竖条导航栏）里定位**所有**微信绿（#07C160）图标块，按从上到下输出。
+// 只取第一个是不够的：搜索「文件传输助手」时，下拉框最上方通常是「搜一搜」，它同样是绿色图标，
+// 点进去只会打开一个搜一搜网页（不产生任何 profile_ext 会话），这正是此前刷新一直失败的根因。
+// 输出格式：候选数 + 每个候选的 "x,y"（点击点取图标块右侧的文字区域中心）。
+// 关键区分一：会话头像是实心绿块（连续 25~35px），而下拉框里的搜索建议文字同样是 #07C160 却是细笔画
+// （同一行最长连续绿段只有 2~5px）。只按颜色统计会把 5 行绿色建议文字全部误判成图标。
+// 关键区分二：真会话条目的图标右侧是绿色会话名；而「元宝」这类 AI 条目图标同样是绿色、名字却是黑字，
+// 且它常出现在「文件传输助手」下方。因此候选还必须在图标右侧找到绿色文字。
 const SCAN_FILE_HELPER_ICON_PY = [
   'import sys',
   'data = sys.stdin.buffer.read()',
@@ -2633,36 +2671,168 @@ const SCAN_FILE_HELPER_ICON_PY = [
   '    s = idx',
   '    while idx < len(data) and data[idx] not in (32, 9, 13, 10): idx += 1',
   '    if idx > s: toks.append(data[s:idx])',
-  'if len(toks) < 3: print("0 0 0"); sys.exit(0)',
+  'if len(toks) < 3: print("0"); sys.exit(0)',
   'w, h = int(toks[1]), int(toks[2])',
   'pix = memoryview(data)[idx + 1:]',
   'xmin = 60',
   'xmax = max(xmin + 30, min(240, w // 2))',
-  'ymax = min(h - 60, 260)',
-  'gy0 = None; gy1 = None; xs_all = []; gap = 0',
+  'ymax = min(h - 120, 560)',
+  'blocks = []',
+  'cur = None',
+  'gap = 0',
   'for y in range(70, ymax, 2):',
   '    row = y * w * 3',
   '    gx = []',
+  '    run = 0',
+  '    maxrun = 0',
+  '    coreend = 0',
   '    for x in range(xmin, xmax, 2):',
   '        p = row + x * 3',
   '        r, g, b = pix[p], pix[p+1], pix[p+2]',
   '        if r < 55 and g > 165 and 55 <= b <= 140:',
   '            gx.append(x)',
-  '    if len(gx) >= 4:',
-  '        if gy0 is None: gy0 = y',
-  '        gy1 = y',
-  '        xs_all.extend(gx)',
+  '            run += 2',
+  '            if run > maxrun:',
+  '                maxrun = run',
+  '                coreend = x',
+  '        else:',
+  '            run = 0',
+  '    if len(gx) >= 3:',
+  '        if cur is None:',
+  '            cur = [y, y, list(gx), maxrun, coreend]',
+  '        else:',
+  '            cur[1] = y',
+  '            cur[2].extend(gx)',
+  '            if maxrun > cur[3]:',
+  '                cur[3] = maxrun',
+  '                cur[4] = coreend',
   '        gap = 0',
-  '    elif gy0 is not None:',
+  '    elif cur is not None:',
   '        gap += 1',
-  '        if gap >= 4: break',
-  'if gy0 is not None and gy1 is not None and (gy1 - gy0) >= 10 and len(xs_all) >= 12:',
-  '    xs_all.sort()',
-  '    cx = min(xs_all[len(xs_all)//2] + 65, 190)',
-  '    cy = (gy0 + gy1) // 2',
-  '    print(f"1 {cx} {cy}")',
-  'else:',
-  '    print("0 0 0")',
+  '        if gap >= 4:',
+  '            blocks.append(cur); cur = None; gap = 0',
+  'if cur is not None: blocks.append(cur)',
+  'cands = []',
+  'for y0, y1, xs, maxrun, coreend in blocks:',
+  '    # 文字行高度只有 10~12px，图标是 ~30px 的方块：用高度 + 实心宽度双重判据，',
+  '    # 既排除绿色建议文字，也能适配不同窗口尺寸下缩小的图标。',
+  '    if (y1 - y0) < 18 or len(xs) < 12:',
+  '        continue',
+  '    if (max(xs) - min(xs)) < 16 or maxrun < 14:',
+  '        continue',
+  '    if coreend <= 0:',
+  '        continue',
+  '    textright = 0',
+  '    for yy in range(y0, y1 + 1):',
+  '        rr = yy * w * 3',
+  '        for xx in range(coreend + 8, min(w, coreend + 140)):',
+  '            pp = rr + xx * 3',
+  '            if pix[pp] < 55 and pix[pp+1] > 165 and 55 <= pix[pp+2] <= 140:',
+  '                textright += 1',
+  '    if textright < 12:',
+  '        continue',
+  '    xs.sort()',
+  '    cx = (xs[0] + xs[-1]) // 2',
+  '    cy = (y0 + y1) // 2',
+  '    cands.append((cx, cy))',
+  'print(str(len(cands)) + ("" if not cands else " " + " ".join("%d,%d" % c for c in cands)))',
+].join('\n');
+
+// 扫描会话列表顶部（置顶区）的绿色方块头像，定位置顶的「文件传输助手」。
+// 置顶会话固定排在列表第一位：直接点它比搜索更稳——不打开下拉框、不会误触「搜一搜」，
+// 也不用担心绿色建议文字。头像列固定在左侧，绿色方块宽度/高度都远大于文字笔画。
+// 输出：命中时 "1 x y"（点击点取行内文字区，避开头像预览），否则 "0"。
+const SCAN_PINNED_HELPER_PY = [
+  'import sys',
+  'data = sys.stdin.buffer.read()',
+  'idx = 0; toks = []',
+  'while len(toks) < 4 and idx < len(data):',
+  '    while idx < len(data) and data[idx] in (32, 9, 13, 10): idx += 1',
+  '    if idx < len(data) and data[idx] == 35:',
+  '        while idx < len(data) and data[idx] != 10: idx += 1',
+  '        continue',
+  '    s = idx',
+  '    while idx < len(data) and data[idx] not in (32, 9, 13, 10): idx += 1',
+  '    if idx > s: toks.append(data[s:idx])',
+  'if len(toks) < 3: print("0"); sys.exit(0)',
+  'w, h = int(toks[1]), int(toks[2])',
+  'pix = memoryview(data)[idx + 1:]',
+  'xmin = 70',
+  'xmax = max(xmin + 20, min(150, w // 2))',
+  'ymax = min(h - 120, 240)',
+  'blocks = []',
+  'cur = None',
+  'gap = 0',
+  'for y in range(70, ymax, 2):',
+  '    row = y * w * 3',
+  '    gx = []',
+  '    run = 0',
+  '    maxrun = 0',
+  '    for x in range(xmin, xmax, 2):',
+  '        p = row + x * 3',
+  '        r, g, b = pix[p], pix[p+1], pix[p+2]',
+  '        if r < 55 and g > 165 and 55 <= b <= 140:',
+  '            gx.append(x)',
+  '            run += 2',
+  '            if run > maxrun: maxrun = run',
+  '        else:',
+  '            run = 0',
+  '    if len(gx) >= 3:',
+  '        if cur is None:',
+  '            cur = [y, y, list(gx), maxrun]',
+  '        else:',
+  '            cur[1] = y',
+  '            cur[2].extend(gx)',
+  '            if maxrun > cur[3]: cur[3] = maxrun',
+  '        gap = 0',
+  '    elif cur is not None:',
+  '        gap += 1',
+  '        if gap >= 4:',
+  '            blocks.append(cur); cur = None; gap = 0',
+  'if cur is not None: blocks.append(cur)',
+  'best = None',
+  'for y0, y1, xs, mr in blocks:',
+  '    if (y1 - y0) < 18 or mr < 24 or (max(xs) - min(xs)) < 20:',
+  '        continue',
+  '    if y0 > 150:',
+  '        continue',
+  '    if best is None or (y1 - y0) > (best[1] - best[0]):',
+  '        best = (y0, y1, xs)',
+  'if best is None:',
+  '    print("0"); sys.exit(0)',
+  'y0, y1, xs = best',
+  'print("1 %d %d" % (min(190, w // 3), (y0 + y1) // 2))',
+].join('\n');
+
+// 判定「右侧聊天区是否已打开某个会话」：会话打开时顶部有深色标题文字、底部有输入工具栏；
+// 未打开（空白欢迎页）时这两处几乎全白。取两处深色像素总数，>阈值即认为已进入会话。
+// 用于校验「点置顶行」是否真的生效（窗口刚激活时首击可能只用于聚焦而被吞掉）。
+const CHECK_CHAT_OPEN_PY = [
+  'import sys',
+  'data = sys.stdin.buffer.read()',
+  'idx = 0; toks = []',
+  'while len(toks) < 4 and idx < len(data):',
+  '    while idx < len(data) and data[idx] in (32, 9, 13, 10): idx += 1',
+  '    if idx < len(data) and data[idx] == 35:',
+  '        while idx < len(data) and data[idx] != 10: idx += 1',
+  '        continue',
+  '    s = idx',
+  '    while idx < len(data) and data[idx] not in (32, 9, 13, 10): idx += 1',
+  '    if idx > s: toks.append(data[s:idx])',
+  'if len(toks) < 3: print("0"); sys.exit(0)',
+  'w, h = int(toks[1]), int(toks[2])',
+  'pix = memoryview(data)[idx + 1:]',
+  'def dark(x, y):',
+  '    p = (y * w + x) * 3',
+  '    return pix[p] < 120 and pix[p+1] < 120 and pix[p+2] < 120',
+  'n = 0',
+  'for y in range(max(30, h * 3 // 100), max(31, h * 9 // 100)):',
+  '    for x in range(max(320, w * 17 // 100), max(321, w * 30 // 100)):',
+  '        if dark(x, y): n += 1',
+  'for y in range(max(30, h * 94 // 100), min(h - 2, h * 97 // 100)):',
+  '    for x in range(max(320, w * 18 // 100), max(321, w * 31 // 100)):',
+  '        if dark(x, y): n += 1',
+  'print("1" if n > 60 else "0")',
 ].join('\n');
 
 // 从聊天区底部向上完整提取最新一颗绿色消息气泡的包围盒 (bx0,by0,bx1,by1)，
@@ -2736,8 +2906,13 @@ const SCAN_LATEST_BUBBLE_LINK_PY = [
 // 在实例内执行「文件传输助手链接法」使微信客户端访问一次公众号链接并刷新缓存中的会话 key：
 // 1) 严格用 --class "^wechat$" 区分主窗口与内置浏览器 WeChatAppEx（两者 WM_NAME 均为「微信」）；
 // 2) 严禁向微信主窗口发 Escape（Linux 微信主窗口收到 Escape 会弹出「退出登录？」确认框）；
-// 3) Ctrl+F 搜「文件传输助手」后跳过左侧导航栏（x>=60）识别下拉框首个 #07C160 微信绿图标点击进入，未识别到则放弃发送（严禁盲点误触其它群聊）；
-// 4) 粘贴发送链接后提取最底部绿色气泡完整包围盒，精准点击第 1 行超链接文字，强校验 WeChatAppEx 窗口聚焦 + 核心缓存落盘后再发 Ctrl+W 关标签并将微信主窗口置顶。
+// 3) 先把上次残留的内置浏览器标签页逐个用 Ctrl+W 关掉（严禁 pkill / windowclose：XDestroyWindow 会
+//    触发 WeChatAppEx BadWindow 崩溃，导致微信与内置浏览器的 IPC 通道断裂）；
+// 4) Ctrl+F 搜「文件传输助手」后定位下拉框里**所有**微信绿图标，从下往上逐个点击：
+//    点到「搜一搜」等会弹出内置浏览器的条目立即关闭并换下一个，只有不弹浏览器的（真正的会话）才继续。
+//    严禁认不出时盲点固定坐标——盲点会把链接发进错误会话；
+// 5) 粘贴发送链接后点绿色气泡里的链接，并以「History 中公众号 URL 计数增加」判定刷新成功
+//    （文件 mtime 会被搜一搜等任意网页刷新，是假阳性），最后关掉内置浏览器并把主窗口置顶。
 export async function refreshArticleViaFileHelper(
   inst: Instance,
   rawUrl: string,
@@ -2746,46 +2921,122 @@ export async function refreshArticleViaFileHelper(
   const validUrl = assertWechatMpUrl(rawUrl);
   const urlB64 = Buffer.from(validUrl, 'utf8').toString('base64');
   const helperNameB64 = Buffer.from('文件传输助手', 'utf8').toString('base64');
-  const cachePyB64 = Buffer.from(READ_WECHAT_CACHE_NS_PY, 'utf8').toString('base64');
+  const mpUrlPyB64 = Buffer.from(COUNT_WECHAT_MP_URLS_PY, 'utf8').toString('base64');
   const helperPyB64 = Buffer.from(SCAN_FILE_HELPER_ICON_PY, 'utf8').toString('base64');
+  const pinnedPyB64 = Buffer.from(SCAN_PINNED_HELPER_PY, 'utf8').toString('base64');
+  const chatOpenPyB64 = Buffer.from(CHECK_CHAT_OPEN_PY, 'utf8').toString('base64');
   const bubblePyB64 = Buffer.from(SCAN_LATEST_BUBBLE_LINK_PY, 'utf8').toString('base64');
+
+  // 关闭所有可见的 WeChatAppEx 窗口（逐个 Ctrl+W；只激活并按键，不销毁窗口）
+  const CLOSE_APPEX_SH = [
+    'APPEX_CLOSED=0',
+    'for aw in $(xdotool search --onlyvisible --class "WeChatAppEx" 2>/dev/null || true); do',
+    '  for k in 1 2 3 4; do',
+    '    xdotool search --onlyvisible --class "WeChatAppEx" 2>/dev/null | grep -qx "$aw" || break',
+    '    xdotool windowactivate --sync "$aw" 2>/dev/null || break',
+    '    sleep 0.15',
+    `    ${xdoKey('ctrl+w')} 2>/dev/null || true`,
+    '    sleep 0.3',
+    '  done',
+    '  APPEX_CLOSED=$((APPEX_CLOSED + 1))',
+    'done',
+  ].join('\n');
 
   return withClipLock(inst.id, async () => {
     cancelClipRestore(inst.id);
     try {
-      // 第一阶段：检查登录态 + 置顶主窗口 + 搜索并确认进入「文件传输助手」会话
+      // 第一阶段：关掉残留页面 → 置顶主窗口 → 优先点置顶的「文件传输助手」；
+      // 若置顶项不可用（未置顶/列表滚动）再回退到搜索下拉框，从下往上挑真正的会话条目。
       const step1Cmd = [
         ...X_PRELUDE,
         CLIP_SAVE,
         FIND_WECHAT_MAIN_SH,
         'if [ -z "$WIN" ]; then echo "ERR_CODE=LOGIN_REQUIRED" >&2; exit 42; fi',
         `echo '${helperPyB64}' | base64 -d > ${CLIP_DIR}/scan_helper.py`,
+        `echo '${pinnedPyB64}' | base64 -d > ${CLIP_DIR}/scan_pinned.py`,
+        `echo '${chatOpenPyB64}' | base64 -d > ${CLIP_DIR}/chat_open.py`,
+        CLOSE_APPEX_SH,
         'xdotool windowactivate --sync "$WIN"',
         'xdotool windowraise "$WIN" 2>/dev/null || true',
-        'sleep 0.18',
-        xdoKey('ctrl+f'),
-        'sleep 0.22',
-        xdoKey('ctrl+a'),
-        xdoKey('BackSpace'),
         `echo '${helperNameB64}' | base64 -d > ${CLIP_DIR}/typed.txt`,
-        `xclip -selection clipboard -i ${CLIP_DIR}/typed.txt >/dev/null 2>&1`,
-        'sleep 0.08',
-        xdoKey('ctrl+v'),
-        'HFOUND=0; HX=0; HY=0',
-        'for try_i in 1 2; do',
-        '  if [ "$try_i" -eq 1 ]; then sleep 0.8; else sleep 0.7; fi',
-        `  HPOS=$(ffmpeg -loglevel error -f x11grab -video_size "\${WW}x\${WH}" -i "\${DISPLAY}+\${WX},\${WY}" -frames:v 1 -f image2pipe -vcodec ppm - | python3 ${CLIP_DIR}/scan_helper.py 2>/dev/null || echo "0 0 0")`,
-        '  set -- $HPOS',
-        '  HFOUND="${1:-0}"; HX="${2:-0}"; HY="${3:-0}"',
-        '  if [ "$HFOUND" = "1" ]; then break; fi',
-        'done',
-        'if [ "$HFOUND" = "1" ]; then',
-        '  xdotool mousemove --sync $((WX + HX)) $((WY + HY)) click 1',
-        '  sleep 0.45',
-        'else',
-        '  xdotool mousemove --sync $((WX + 360)) $((WY + 28)) click 1 2>/dev/null || true',
+        'ACCEPT=""; TRIED=0; HN=0; PINNED=0',
+        // 首选：用户把「文件传输助手」置顶了，它固定在会话列表第一行（绿色方块头像）。
+        // 直接点它最稳——不打开搜索下拉框，就不会误触「搜一搜」或绿色建议文字。
+        `POUT=$(ffmpeg -loglevel error -f x11grab -video_size "\${WW}x\${WH}" -i "\${DISPLAY}+\${WX},\${WY}" -frames:v 1 -f image2pipe -vcodec ppm - | python3 ${CLIP_DIR}/scan_pinned.py 2>/dev/null || echo "0")`,
+        'set -- $POUT',
+        'if [ "${1:-0}" = "1" ]; then',
+        '  PCX="${2:-0}"; PCY="${3:-0}"',
+        '  # 窗口刚激活时首击可能只用于聚焦而被吞掉，点两次并校验聊天区确实打开（标题+工具栏出现）。',
+        '  for attempt in 1 2; do',
+        '    xdotool mousemove --sync $((WX + PCX)) $((WY + PCY))',
+        '    sleep 0.08',
+        '    xdotool click 1',
+        '    sleep 1.0',
+        '    APP=$(xdotool search --onlyvisible --class "WeChatAppEx" 2>/dev/null | head -n 1)',
+        '    if [ -n "$APP" ]; then',
+        '      xdotool windowactivate --sync "$APP" 2>/dev/null || true',
+        '      sleep 0.15',
+        `      ${xdoKey('ctrl+w')} 2>/dev/null || true`,
+        '      sleep 0.4',
+        '      break',
+        '    fi',
+        `    COPEN=$(ffmpeg -loglevel error -f x11grab -video_size "\${WW}x\${WH}" -i "\${DISPLAY}+\${WX},\${WY}" -frames:v 1 -f image2pipe -vcodec ppm - | python3 ${CLIP_DIR}/chat_open.py 2>/dev/null || echo "0")`,
+        '    if [ "$COPEN" = "1" ]; then',
+        '      ACCEPT="$PCX,$PCY"; PINNED=1',
+        '      break',
+        '    fi',
+        '    xdotool windowactivate --sync "$WIN" 2>/dev/null || true',
+        '    sleep 0.3',
+        '  done',
         'fi',
-        'echo "HELPER_FOUND=$HFOUND HELPER_POS=${HX},${HY}"',
+        // 回退：搜索「文件传输助手」，从下往上逐个试：搜索结果最上方的「搜一搜」同样是绿图标，
+        // 点它会打开内置浏览器。每次点击后下拉框都会关闭，所以每轮重新搜索、按「已试次数」
+        // 从下往上取下一个候选，绝不使用上一轮的旧坐标去点已经消失的下拉框（否则会点进任意聊天）。
+        'if [ -z "$ACCEPT" ]; then',
+        'for round in 1 2 3 4; do',
+        '  xdotool windowactivate --sync "$WIN" 2>/dev/null || true',
+        '  sleep 0.15',
+        `  ${xdoKey('ctrl+f')}`,
+        '  sleep 0.22',
+        `  ${xdoKey('ctrl+a')}`,
+        `  ${xdoKey('BackSpace')}`,
+        `  xclip -selection clipboard -i ${CLIP_DIR}/typed.txt >/dev/null 2>&1`,
+        '  sleep 0.08',
+        `  ${xdoKey('ctrl+v')}`,
+        '  sleep 0.85',
+        `  HOUT=$(ffmpeg -loglevel error -f x11grab -video_size "\${WW}x\${WH}" -i "\${DISPLAY}+\${WX},\${WY}" -frames:v 1 -f image2pipe -vcodec ppm - | python3 ${CLIP_DIR}/scan_helper.py 2>/dev/null || echo "0")`,
+        '  set -- $HOUT',
+        '  HN="${1:-0}"',
+        '  shift || true',
+        '  IDX=$((HN - TRIED))',
+        '  if [ "$IDX" -lt 1 ]; then break; fi',
+        '  eval "pos=\\${$IDX}"',
+        '  cx="${pos%,*}"; cy="${pos#*,}"',
+        '  xdotool mousemove --sync $((WX + cx)) $((WY + cy))',
+        '  sleep 0.08',
+        '  xdotool click 1',
+        '  sleep 1.1',
+        '  APP=$(xdotool search --onlyvisible --class "WeChatAppEx" 2>/dev/null | head -n 1)',
+        '  if [ -n "$APP" ]; then',
+        '    xdotool windowactivate --sync "$APP" 2>/dev/null || true',
+        '    sleep 0.15',
+        `    ${xdoKey('ctrl+w')} 2>/dev/null || true`,
+        '    sleep 0.45',
+        '    TRIED=$((TRIED + 1))',
+        '    continue',
+        '  fi',
+        // 没弹出浏览器：进入会话后搜索下拉框消失。重新扫一次确认绿图标归零，避免「点空处」也被当成成功。
+        `  RECHECK=$(ffmpeg -loglevel error -f x11grab -video_size "\${WW}x\${WH}" -i "\${DISPLAY}+\${WX},\${WY}" -frames:v 1 -f image2pipe -vcodec ppm - | python3 ${CLIP_DIR}/scan_helper.py 2>/dev/null || echo "1")`,
+        '  set -- $RECHECK',
+        '  if [ "${1:-1}" = "0" ]; then',
+        '    ACCEPT="$pos"',
+        '    break',
+        '  fi',
+        '  TRIED=$((TRIED + 1))',
+        'done',
+        'fi',
+        'xdotool windowactivate --sync "$WIN" 2>/dev/null || true',
+        'echo "HELPER_ACCEPT=$ACCEPT HELPER_CANDS=$HN PRECLEANED=$APPEX_CLOSED PINNED=$PINNED"',
       ].join('\n');
 
       let step1Out = '';
@@ -2802,17 +3053,24 @@ export async function refreshArticleViaFileHelper(
         throw e;
       }
 
-      const helperFound = /HELPER_FOUND=1/.test(step1Out);
-      const helperPos = step1Out.match(/HELPER_POS=([0-9,]+)/)?.[1];
-      if (!helperFound) {
+      const helperPos = step1Out.match(/HELPER_ACCEPT=([0-9,]+)/)?.[1];
+      const helperCandidates = Number(step1Out.match(/HELPER_CANDS=(\d+)/)?.[1] || '0');
+      const precleaned = Number(step1Out.match(/PRECLEANED=(\d+)/)?.[1] || '0');
+      const pinnedHit = /PINNED=1/.test(step1Out);
+      if (!helperPos) {
         return {
           ok: true,
           refreshed: false,
           detail: {
             helperPos,
+            helperCandidates,
+            precleaned,
+            pinnedHit: false,
             appexOpened: false,
             cacheUpdated: false,
-            reason: '未在微信搜索结果中识别到「文件传输助手」图标，已中止发送以免误触其它会话',
+            reason: helperCandidates > 0
+              ? '搜索结果里的绿图标点开后全是内置浏览器页面（疑似「搜一搜」），未找到「文件传输助手」会话，已中止发送'
+              : '未在微信搜索结果或置顶会话中识别到「文件传输助手」，已中止发送以免误触其它会话',
           },
         };
       }
@@ -2824,13 +3082,14 @@ export async function refreshArticleViaFileHelper(
         throw err;
       }
 
-      // 第二阶段：粘贴发送链接 → 点击前采样缓存基准 → 点击最新气泡第 1 行超链接文字（支持重试）→ 强校验 WeChatAppEx 打开与缓存落盘 → Ctrl+W 收尾
+      // 第二阶段：粘贴发送链接 → 记录公众号 URL 计数基准 → 点击最新气泡第 1 行超链接文字（支持重试）
+      // → 以「公众号 URL 计数增加」强校验刷新 → 关掉内置浏览器并把主窗口置顶
       const step2Cmd = [
         ...X_PRELUDE,
         FIND_WECHAT_MAIN_SH,
         'if [ -z "$WIN" ]; then echo "ERR_CODE=LOGIN_REQUIRED" >&2; exit 42; fi',
         `mkdir -p ${CLIP_DIR}`,
-        `echo '${cachePyB64}' | base64 -d > ${CLIP_DIR}/cache_ns.py`,
+        `echo '${mpUrlPyB64}' | base64 -d > ${CLIP_DIR}/mp_urls.py`,
         `echo '${bubblePyB64}' | base64 -d > ${CLIP_DIR}/scan_bubble.py`,
         'xdotool windowactivate --sync "$WIN"',
         'IN_X=$((WW - 300)); if [ "$IN_X" -lt 480 ]; then IN_X=480; fi',
@@ -2846,7 +3105,7 @@ export async function refreshArticleViaFileHelper(
         'sleep 0.25',
         xdoKey('Return'),
         'sleep 0.95',
-        `BEFORE_NS=$(python3 ${CLIP_DIR}/cache_ns.py 2>/dev/null || echo 0)`,
+        `BEFORE_N=$(python3 ${CLIP_DIR}/mp_urls.py 2>/dev/null || echo 0)`,
         `BPOS=$(ffmpeg -loglevel error -f x11grab -video_size "\${WW}x\${WH}" -i "\${DISPLAY}+\${WX},\${WY}" -frames:v 1 -f image2pipe -vcodec ppm - | python3 ${CLIP_DIR}/scan_bubble.py 2>/dev/null || echo "0 0 0 0 0 0 0 0 0 0")`,
         'set -- $BPOS',
         'BFOUND="${1:-0}"; BX0="${2:-0}"; BY0="${3:-0}"; BX1="${4:-0}"; BY1="${5:-0}"',
@@ -2878,12 +3137,12 @@ export async function refreshArticleViaFileHelper(
         'fi',
         'if [ "$APPEX_OPENED" = "1" ]; then',
         '  c_i=0',
-        '  while [ "$c_i" -lt 16 ]; do',
-        '    sleep 0.5',
-        `    NOW_NS=$(python3 ${CLIP_DIR}/cache_ns.py 2>/dev/null || echo 0)`,
-        '    if [ "$NOW_NS" -gt "$BEFORE_NS" ] 2>/dev/null; then',
+        '  while [ "$c_i" -lt 20 ]; do',
+        '    sleep 0.6',
+        `    NOW_N=$(python3 ${CLIP_DIR}/mp_urls.py 2>/dev/null || echo 0)`,
+        '    if [ "$NOW_N" -gt "$BEFORE_N" ] 2>/dev/null; then',
         '      CACHE_UPDATED=1',
-        '      if [ "$c_i" -lt 3 ]; then sleep 1.8; else sleep 1.2; fi',
+        '      if [ "$c_i" -lt 3 ]; then sleep 2.0; else sleep 1.4; fi',
         '      REFRESHED=1',
         '      break',
         '    fi',
@@ -2891,16 +3150,13 @@ export async function refreshArticleViaFileHelper(
         '  done',
         'fi',
         // 严禁调用 pkill 或 xdotool windowclose（libxdo 的 windowclose 底层调用 XDestroyWindow 强拆顶层及子窗口，
-        // 会触发 WeChatAppEx X11 BadWindow 致命错误崩溃，导致微信主进程与内置浏览器的常驻 IPC 通道断裂）：
-        // 仅在当前聚焦窗口为 WeChatAppEx 时发送一次 Ctrl+W 让浏览器内部正常关闭标签页，再将微信主窗口置顶回前台。
-        'FOCUS_WIN=$(xdotool getwindowfocus 2>/dev/null || true)',
-        'if [ -n "$FOCUS_WIN" ] && [ "$FOCUS_WIN" != "$WIN" ] && xdotool search --onlyvisible --class "WeChatAppEx" 2>/dev/null | grep -qx "$FOCUS_WIN"; then',
-        `  ${xdoKey('ctrl+w')} 2>/dev/null || true`,
-        '  sleep 0.2',
-        'fi',
+        // 会触发 WeChatAppEx X11 BadWindow 致命错误崩溃，导致微信主进程与内置浏览器的常驻 IPC 通道断裂）。
+        // 逐个激活内置浏览器窗口发 Ctrl+W（浏览器内部关标签，不销毁窗口），把本轮打开的所有页面都收掉，
+        // 避免历史版本遗留的「搜一搜」页面越积越多。
+        CLOSE_APPEX_SH,
         'xdotool windowactivate --sync "$WIN" 2>/dev/null || true',
-        `rm -f ${CLIP_DIR}/scan_helper.py ${CLIP_DIR}/cache_ns.py ${CLIP_DIR}/scan_bubble.py 2>/dev/null || true`,
-        'echo "BUBBLE_FOUND=$BFOUND BBOX=${BX0},${BY0},${BX1},${BY1} CLICK=$LAST_CLICK ATTEMPTS=$ATTEMPTS APPEX_OPENED=$APPEX_OPENED CACHE_UPDATED=$CACHE_UPDATED REFRESHED=$REFRESHED"',
+        `rm -f ${CLIP_DIR}/scan_helper.py ${CLIP_DIR}/mp_urls.py ${CLIP_DIR}/scan_bubble.py 2>/dev/null || true`,
+        'echo "BUBBLE_FOUND=$BFOUND BBOX=${BX0},${BY0},${BX1},${BY1} CLICK=$LAST_CLICK ATTEMPTS=$ATTEMPTS APPEX_OPENED=$APPEX_OPENED CACHE_UPDATED=$CACHE_UPDATED REFRESHED=$REFRESHED CLOSED=$APPEX_CLOSED"',
       ].join('\n');
 
       const step2Out = await execCapture(inst, ['sh', '-c', step2Cmd]);
@@ -2919,7 +3175,7 @@ export async function refreshArticleViaFileHelper(
         } else if (!appexOpened) {
           reason = '已点击消息气泡中的链接位置，但微信内置浏览器（WeChatAppEx）未弹出（请确认实例已开启 seccomp=unconfined 或桌面未被弹窗遮挡）';
         } else if (!cacheUpdated) {
-          reason = '内置浏览器已弹出，但等待超时未检测到新的会话缓存落盘（页面可能加载缓慢或受网络限制）';
+          reason = '内置浏览器已打开文章，但等待超时未检测到新的公众号会话缓存（页面可能加载缓慢或受网络限制）';
         }
       }
 
@@ -2928,6 +3184,9 @@ export async function refreshArticleViaFileHelper(
         refreshed,
         detail: {
           helperPos,
+          helperCandidates,
+          precleaned,
+          pinnedHit,
           bubbleBbox,
           clickPos,
           attempts,

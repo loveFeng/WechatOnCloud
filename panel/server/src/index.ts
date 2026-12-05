@@ -137,9 +137,11 @@ import { appendInstanceLog, readInstanceLog, appendPanelLog, readPanelLog, prune
 import {
   addonContainerName,
   ensureAddons,
+  getAddonManifest,
   getInstanceAddonStatuses,
   listCatalogAddons,
   reconcileAllAddons,
+  redactAddonSecrets,
   sanitizeInstalledAddons,
   verifyAddonRequestToken,
 } from './addons.js';
@@ -534,8 +536,11 @@ app.get('/api/instances', async (req, reply) => {
       ]);
       // 只下发 publicInstance：此前直接展开整条记录，连 kasm 凭据（store 里注明「永不下发前端」）和创建失败的原始报错也带给了浏览器
       const provision = provisionView(inst, runtime, u.role === 'admin');
+      const pub = publicInstance(inst);
       return {
-        ...publicInstance(inst),
+        ...pub,
+        // 非管理员不下发插件选项里的登录凭据（视频号下载的 cookie 等）。
+        ...(u.role === 'admin' ? {} : { addons: redactAddonSecrets(pub.addons) }),
         runtime,
         wechat: wx,
         imageVersion,
@@ -702,16 +707,29 @@ app.put('/api/admin/instances/:id/addons', async (req, reply) => {
   return { instance: publicInstance(updated), addonStatuses };
 });
 
-// 查看某实例的 MCP 接入端点与 Bearer token（仅管理员）
+// 查看某实例的 MCP 接入端点与 Bearer token（仅管理员）。
+// 一个实例可同时启用多个 MCP 插件（归档 / 视频号下载），各自有独立的反代路径。
 app.get('/api/admin/instances/:id/addons/mcp', async (req, reply) => {
   if (!requireAdmin(req, reply)) return;
   const inst = findInstance((req.params as any).id);
   if (!inst) return reply.code(404).send({ error: '实例不存在' });
-  const enabled = !!(inst.addons || []).some((a) => a.id === 'wxdown-archiver' && a.enabled !== false);
+  const enabledIds = new Set((inst.addons || []).filter((a) => a && a.enabled !== false).map((a) => a.id));
+  // 返回全部支持 MCP 的插件端点，并带 enabled 标记：前端按当前勾选状态即时显示，
+  // 无需先保存再刷新。
+  const endpoints = Object.entries(MCP_ROUTES).map(([prefix, addonId]) => ({
+    addonId,
+    name: getAddonManifest(addonId)?.name || addonId,
+    path: `/mcp/${prefix}/${inst.id}`,
+    enabled: enabledIds.has(addonId),
+  }));
+  const active = endpoints.filter((e) => e.enabled);
+  // 兼容旧字段：默认指向归档插件；没有归档插件时退到第一个已启用端点。
+  const fallback = active.find((e) => e.addonId === DEFAULT_MCP_ADDON) || active[0];
   return {
-    enabled,
-    path: `/mcp/wxdown/${inst.id}`,
+    enabled: active.length > 0,
+    path: fallback?.path || `/mcp/wxdown/${inst.id}`,
     mcpToken: inst.mcpToken || '',
+    endpoints,
   };
 });
 
@@ -726,10 +744,20 @@ app.post('/api/admin/instances/:id/addons/mcp/rotate', async (req, reply) => {
   appendPanelLog('INFO', `管理员 ${admin.username} 轮换了实例「${updated.name}」(id=${id}) 的插件与 MCP 凭据`);
   appendInstanceLog(id, `[addon] 插件与 MCP 凭据已由 ${admin.username} 轮换`);
   await ensureAddons(updated).catch(() => {});
+  const enabledIds = new Set((updated.addons || []).filter((a) => a && a.enabled !== false).map((a) => a.id));
+  const endpoints = Object.entries(MCP_ROUTES).map(([prefix, addonId]) => ({
+    addonId,
+    name: getAddonManifest(addonId)?.name || addonId,
+    path: `/mcp/${prefix}/${updated.id}`,
+    enabled: enabledIds.has(addonId),
+  }));
+  const active = endpoints.filter((e) => e.enabled);
+  const fallback = active.find((e) => e.addonId === DEFAULT_MCP_ADDON) || active[0];
   return {
     ok: true,
-    path: `/mcp/wxdown/${updated.id}`,
+    path: fallback?.path || `/mcp/wxdown/${updated.id}`,
     mcpToken: updated.mcpToken || '',
+    endpoints,
   };
 });
 
@@ -2214,7 +2242,7 @@ app.post('/api/addon/v1/instances/:id/actions/restart-wechat', async (req, reply
   return { ok: true };
 });
 
-// ---------- MCP 按需反向代理（/mcp/wxdown/:id 与单实例默认 /mcp/wxdown，§13.5） ----------
+// ---------- MCP 按需反向代理（/mcp/<插件id>/:id，兼容旧的 /mcp/wxdown 路径，§13.5） ----------
 function verifyMcpBearer(authHeader: string | undefined, expectedToken: string | undefined): boolean {
   if (!expectedToken) return false;
   const m = typeof authHeader === 'string' ? authHeader.match(/^Bearer\s+(\S+)$/i) : null;
@@ -2225,64 +2253,80 @@ function verifyMcpBearer(authHeader: string | undefined, expectedToken: string |
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-const mcpProxyHandler = async (req: FastifyRequest, reply: FastifyReply) => {
-  const paramId = (req.params as any)?.id as string | undefined;
-  let inst: Instance | undefined;
-  if (paramId) {
-    inst = findInstance(paramId);
-  } else {
-    // 未指定 :id 时：若全局仅一个实例启用了 wxdown-archiver，或凭 Bearer mcpToken 唯一匹配某实例，则自动路由
-    const candidates = listInstances().filter((i) => (i.addons || []).some((a) => a.id === 'wxdown-archiver' && a.enabled !== false));
-    inst = candidates.find((i) => verifyMcpBearer(req.headers.authorization, i.mcpToken)) || (candidates.length === 1 ? candidates[0] : undefined);
-  }
-  if (!inst) {
-    return reply.code(404).send({ error: '未找到启用了 wxdown-archiver 插件的目标实例' });
-  }
-  if (!verifyMcpBearer(req.headers.authorization, inst.mcpToken)) {
-    return reply.code(401).send({ error: '缺少或无效的 MCP Bearer token' });
-  }
-
-  const upstreamUrl = `http://${addonContainerName(inst.id, 'wxdown-archiver')}:4545/mcp`;
-  const fwdHeaders: Record<string, string> = {
-    authorization: String(req.headers.authorization || ''),
-  };
-  for (const h of ['content-type', 'accept', 'mcp-session-id']) {
-    const v = req.headers[h];
-    if (typeof v === 'string' && v) fwdHeaders[h] = v;
-  }
-
-  const bodyAllowed = req.method !== 'GET' && req.method !== 'HEAD';
-  const rawBody = bodyAllowed && req.body !== undefined && req.body !== null
-    ? typeof req.body === 'string' || Buffer.isBuffer(req.body)
-      ? req.body
-      : JSON.stringify(req.body)
-    : undefined;
-
-  const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), 55_000);
-  try {
-    const upRes = await fetch(upstreamUrl, {
-      method: req.method,
-      headers: fwdHeaders,
-      body: rawBody as any,
-      signal: ctl.signal,
-    });
-    reply.code(upRes.status);
-    for (const h of ['content-type', 'mcp-session-id']) {
-      const val = upRes.headers.get(h);
-      if (val) reply.header(h, val);
-    }
-    const buf = Buffer.from(await upRes.arrayBuffer());
-    return reply.send(buf);
-  } catch (e: any) {
-    return reply.code(502).send({ error: `MCP sidecar 不可达：${e?.message || e}` });
-  } finally {
-    clearTimeout(timer);
-  }
+// 各插件对外暴露的 MCP 路径前缀 → 插件 id。wxdown 保留旧路径，避免已配置的客户端失效。
+const MCP_ROUTES: Record<string, string> = {
+  wxdown: 'wxdown-archiver',
+  sphdown: 'sphdown-channels',
 };
+const DEFAULT_MCP_ADDON = 'wxdown-archiver';
 
-app.all('/mcp/wxdown', mcpProxyHandler);
-app.all('/mcp/wxdown/:id', mcpProxyHandler);
+// 按插件 id 生成 MCP 反代处理函数（每个插件一个 upstream 端口）。
+function makeMcpProxyHandler(addonId: string, label: string) {
+  return async (req: FastifyRequest, reply: FastifyReply) => {
+    const paramId = (req.params as any)?.id as string | undefined;
+    let inst: Instance | undefined;
+    if (paramId) {
+      inst = findInstance(paramId);
+    } else {
+      // 未指定 :id 时：若全局仅一个实例启用了该插件，或凭 Bearer mcpToken 唯一匹配某实例，则自动路由
+      const candidates = listInstances().filter((i) => (i.addons || []).some((a) => a.id === addonId && a.enabled !== false));
+      inst = candidates.find((i) => verifyMcpBearer(req.headers.authorization, i.mcpToken)) || (candidates.length === 1 ? candidates[0] : undefined);
+    }
+    if (!inst) {
+      return reply.code(404).send({ error: `未找到启用了 ${label} 插件的目标实例` });
+    }
+    if (!verifyMcpBearer(req.headers.authorization, inst.mcpToken)) {
+      return reply.code(401).send({ error: '缺少或无效的 MCP Bearer token' });
+    }
+    const manifest = getAddonManifest(addonId);
+    const port = manifest?.mcp?.port || 4545;
+    const mcpPath = manifest?.mcp?.path || '/mcp';
+
+    const upstreamUrl = `http://${addonContainerName(inst.id, addonId)}:${port}${mcpPath}`;
+    const fwdHeaders: Record<string, string> = {
+      authorization: String(req.headers.authorization || ''),
+    };
+    for (const h of ['content-type', 'accept', 'mcp-session-id']) {
+      const v = req.headers[h];
+      if (typeof v === 'string' && v) fwdHeaders[h] = v;
+    }
+
+    const bodyAllowed = req.method !== 'GET' && req.method !== 'HEAD';
+    const rawBody = bodyAllowed && req.body !== undefined && req.body !== null
+      ? typeof req.body === 'string' || Buffer.isBuffer(req.body)
+        ? req.body
+        : JSON.stringify(req.body)
+      : undefined;
+
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 55_000);
+    try {
+      const upRes = await fetch(upstreamUrl, {
+        method: req.method,
+        headers: fwdHeaders,
+        body: rawBody as any,
+        signal: ctl.signal,
+      });
+      reply.code(upRes.status);
+      for (const h of ['content-type', 'mcp-session-id']) {
+        const val = upRes.headers.get(h);
+        if (val) reply.header(h, val);
+      }
+      const buf = Buffer.from(await upRes.arrayBuffer());
+      return reply.send(buf);
+    } catch (e: any) {
+      return reply.code(502).send({ error: `MCP sidecar 不可达：${e?.message || e}` });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
+for (const [prefix, addonId] of Object.entries(MCP_ROUTES)) {
+  const handler = makeMcpProxyHandler(addonId, prefix);
+  app.all(`/mcp/${prefix}`, handler);
+  app.all(`/mcp/${prefix}/:id`, handler);
+}
 
 // ---------- 静态 SPA + 前端路由回退 ----------
 await app.register(fstatic, { root: STATIC_DIR, wildcard: false, index: ['index.html'] });

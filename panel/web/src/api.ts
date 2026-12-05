@@ -86,10 +86,17 @@ export interface AddonRuntimeStatus {
   updatedAt?: string;
   accounts?: string[];
 }
+export interface McpEndpointInfo {
+  addonId: string;
+  name: string;
+  path: string;
+  enabled?: boolean;
+}
 export interface McpConnectionInfo {
   enabled: boolean;
-  path: string;
+  path: string; // 兼容字段：默认端点（归档插件优先）
   mcpToken: string;
+  endpoints?: McpEndpointInfo[];
 }
 
 export interface PanelInstance {
@@ -396,7 +403,7 @@ export const api = {
   getInstanceMcpInfo: (id: string) =>
     req<McpConnectionInfo>(`/api/admin/instances/${id}/addons/mcp`),
   rotateInstanceMcpToken: (id: string) =>
-    req<{ ok: boolean; path: string; mcpToken: string }>(`/api/admin/instances/${id}/addons/mcp/rotate`, {
+    req<{ ok: boolean; path: string; mcpToken: string; endpoints?: McpEndpointInfo[] }>(`/api/admin/instances/${id}/addons/mcp/rotate`, {
       method: 'POST',
     }),
   regenMachineId: (id: string) =>
