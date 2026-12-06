@@ -3013,6 +3013,26 @@ export async function openUrlViaFileHelper(
         CLOSE_APPEX_SH,
         'xdotool windowactivate --sync "$WIN"',
         'xdotool windowraise "$WIN" 2>/dev/null || true',
+        // 等主窗口重绘（关闭 AppEx 后立即截图可能拍到过渡态）。
+        'sleep 0.35',
+        // 清理上一次失败搜索残留的下拉框：搜索框里还留着「文件传输助手」文字、下拉展开时会
+        // 遮住左侧会话列表，导致 pinned 扫描看不到置顶行（NAS 实测根因）。
+        // 做法：点搜索框 → 全选 → 删除；再点右侧聊天区空白关闭下拉。
+        // 严禁发 Escape（Linux 微信主窗口收到会弹「退出登录？」确认框）。
+        'xdotool mousemove --sync $((WX + 150)) $((WY + 53))',
+        'sleep 0.1',
+        'xdotool click 1',
+        'sleep 0.25',
+        `  ${xdoKey('ctrl+a')}`,
+        'sleep 0.05',
+        `  ${xdoKey('BackSpace')}`,
+        'sleep 0.25',
+        'xdotool mousemove --sync $((WX + WW * 55 / 100)) $((WY + WH * 55 / 100))',
+        'sleep 0.1',
+        'xdotool click 1',
+        'sleep 0.35',
+        'xdotool windowactivate --sync "$WIN" 2>/dev/null || true',
+        'sleep 0.2',
         `echo '${helperNameB64}' | base64 -d > ${CLIP_DIR}/typed.txt`,
         'ACCEPT=""; TRIED=0; HN=0; PINNED=0',
         // 首选：用户把「文件传输助手」置顶了，它固定在会话列表第一行（绿色方块头像）。
