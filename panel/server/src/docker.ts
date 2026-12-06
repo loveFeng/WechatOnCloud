@@ -2647,9 +2647,11 @@ export interface RefreshArticleDetail {
 // 统计「微信内置浏览器打开公众号页面的累计次数」，用于判定刷新是否真的发生。
 // 不用文件 mtime：搜一搜、任意网页都会写 History，mtime 必然变化，是假阳性。
 // 也不用 URL 字符串出现次数：同一篇文章重复打开不会在 urls 表新增一行，计数不会涨。
-// 判据一（主力）：Share Data 是明文 SQLite，内置浏览器每打开一个 mp.weixin.qq.com 页面
-//   （文章 /s/ 或主页 profile_ext）都会写入 share_data_table 一行；用它数公众号页面行数，
-//   重复打开同一篇也会因 click_id 不同而新增一行，单调递增。
+// 判据一（主力）：Share Data 的 share_data_table + Favicons 的 icon_mapping 里 mp.weixin.qq.com
+//   行数之和，单调递增。实测 4.1.13.26（老内核 NAS 能跑 AppEx 的版本）打开文章/主页时
+//   Share Data 不新增行，带 key 的页面 URL 只落在 Favicons.icon_mapping（每次打开新增若干行）；
+//   若只数 Share Data，cacheUpdated 永远 false（NAS 实测：appexOpened=true、key 已落盘，
+//   仍报「等待超时未检测到新的公众号会话缓存」502）。故两者都数。
 // 判据二（补充）：未加密的 History 里 visits 表逐次访问计数；加密 profile 读不了就跳过。
 // 数据库被微信占用时用「拷贝到临时目录再读」避免 locked。
 const COUNT_WECHAT_MP_URLS_PY = [
@@ -2678,6 +2680,13 @@ const COUNT_WECHAT_MP_URLS_PY = [
   '        if os.path.isdir(p):',
   '            continue',
   '        total += count_db(p, "select count(*) from share_data_table where url like \'%mp.weixin.qq.com%\'")',
+  '    except Exception:',
+  '        pass',
+  'for p in glob.glob("/config/.xwechat/radium/web/profiles/**/Favicons", recursive=True):',
+  '    try:',
+  '        if os.path.isdir(p):',
+  '            continue',
+  '        total += count_db(p, "select count(*) from icon_mapping where page_url like \'%mp.weixin.qq.com%\'")',
   '    except Exception:',
   '        pass',
   'for p in glob.glob("/config/.xwechat/radium/web/profiles/**/History", recursive=True):',
